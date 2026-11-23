@@ -118,6 +118,7 @@ use crate::migration_engine::{
     AdapterError, MigrationWallet, account_migration, account_store, stored_orchard_fvk,
 };
 use crate::migration_finalize;
+use crate::migration_nu7::Nu7Guard;
 use crate::migration_plan_cache;
 use crate::{
     NETWORK_ID_MAINNET, NETWORK_ID_TESTNET, NetworkParams, account_uuid_from_bytes,
@@ -392,6 +393,11 @@ impl CallCtx {
     /// references) keeps using `tip()`.
     fn target(&self) -> anyhow::Result<BlockHeight> {
         Ok(target_from_tip(self.tip()?))
+    }
+
+    /// What NU7 leaves of a run, from this wallet's point of view (see [`crate::migration_nu7`]).
+    fn nu7_guard(&self) -> anyhow::Result<Nu7Guard> {
+        Nu7Guard::of(&self.wallet)
     }
 }
 
@@ -1061,12 +1067,18 @@ fn commit_or_resume(
     unsigned_out: bool,
     plan_handle: migration_plan_cache::PlanHandle,
 ) -> anyhow::Result<(MigrationState, Vec<(MigrationTransferId, Vec<u8>, u32)>)> {
+    let guard = ctx.nu7_guard()?;
     {
         let store = account_store(&ctx.wallet, ctx.account, &mut ctx.store_conn)?;
         if let Some(state) = store
             .get_migration()
             .map_err(|e| anyhow!("migration store read failed: {e}"))?
         {
+            if guard.is_stranded(&state) {
+                return Err(plan_stale(
+                    "the stored run was signed before NU7 and can no longer be mined",
+                ));
+            }
             if !state.is_terminal() {
                 // Re-serve path: the row's own kind carries its action weight (the same weight
                 // the plan's now-consumed signing-rounds preview used), never re-derived from the
@@ -1080,6 +1092,12 @@ fn commit_or_resume(
                 return Ok((state, unsigned));
             }
         }
+    }
+
+    if guard.is_behind_activation() {
+        return Err(plan_stale(
+            "the wallet has not synced past NU7 activation; sync first",
+        ));
     }
 
     let cached = migration_plan_cache::get(&ctx.db_path, ctx.account_bytes, plan_handle)
@@ -1179,12 +1197,19 @@ fn serve_for_broadcast(
     state: &MigrationState,
     id: MigrationTransferId,
 ) -> anyhow::Result<(Vec<u8>, [u8; 32])> {
-    let txid = state
+    let row = state
         .transactions()
         .iter()
         .find(|t| t.id() == id)
-        .map(|t| <[u8; 32]>::from(t.txid()))
         .ok_or_else(|| anyhow!("no migration transaction with id {}", u32::from(id)))?;
+    // Ahead of the seam, which would record its inputs as spent until it expires.
+    if ctx.nu7_guard()?.is_dead(row) {
+        return Err(anyhow!(
+            "migration transaction {} was signed before NU7 and can no longer be mined",
+            u32::from(id)
+        ));
+    }
+    let txid = <[u8; 32]>::from(row.txid());
     let mut store = account_store(&ctx.wallet, ctx.account, &mut ctx.store_conn)?;
     let tx = store
         .take_transaction_for_broadcast(UnwrapErr(SysRng), state, id)
@@ -1309,7 +1334,7 @@ struct ProveOutcome {
 /// broadcast schedule arrives, so proofs are produced as the wallet scans rather than on the
 /// delivery path — by broadcast time there is nothing left to do but broadcast.
 ///
-/// TWO KINDS OF SKIP, neither fatal and neither a reason to stop — the rows behind still prove:
+/// THREE KINDS OF SKIP, none fatal and none a reason to stop — the rows behind still prove:
 ///
 /// - A row that is no longer `Signed` (already `Proved` by an earlier chunk, broadcast, mined, or
 ///   awaiting a signature) is passed over. A STALE INSTRUCTION IS THEREFORE SAFE: the engine
@@ -1317,6 +1342,7 @@ struct ProveOutcome {
 ///   at worst do nothing.
 /// - A row the wallet cannot prove YET (its anchor witness not scanned/retained) is left `Signed`
 ///   for a later call, which the next crank re-offers among the still-unproved remainder.
+/// - A row signed before NU7 can never be mined (see [`crate::migration_nu7`]).
 ///
 /// A row that only becomes provable BECAUSE an earlier member proved is NOT picked up here: the
 /// ids are a snapshot, not re-derived mid-call. The caller advances again to collect it.
@@ -1337,6 +1363,7 @@ fn prove_named_rows(
     ) -> anyhow::Result<bool>,
 ) -> anyhow::Result<ProveOutcome> {
     let mut outcome = ProveOutcome::default();
+    let guard = ctx.nu7_guard()?;
     for &id in ids {
         // `max_proofs` caps SUCCESSFUL proofs per call so an FFI caller can chunk a sweep:
         // each proof is seconds of CPU, and a platform serializing DB access behind one
@@ -1348,10 +1375,9 @@ fn prove_named_rows(
         }
         // The staleness skip. Only a `Signed` row is proving work; anything else the instruction
         // still names has been overtaken, and re-proving it would be wasted CPU at best.
-        let still_signed = state
-            .transactions()
-            .iter()
-            .any(|t| t.id() == id && matches!(t.state(), MigrationTxState::Signed));
+        let still_signed = state.transactions().iter().any(|t| {
+            t.id() == id && matches!(t.state(), MigrationTxState::Signed) && !guard.is_dead(t)
+        });
         if !still_signed {
             continue;
         }
@@ -2676,6 +2702,19 @@ pub unsafe extern "C" fn zcashlc_migration_advance_step(
         // (`Advance::next`) — this conduit marshals both, the step via the borrow `.step()`
         // returns and the outlook via `.next()`, onto every arm below.
         let advance = drive_advance(&mut ctx, &mut state, estimated_tip)?;
+        // After the crank, whose sweep promotes what the scan has seen mined. A run that NU7
+        // stranded is driven no further, because the engine would still offer its transactions: it
+        // asks for a sync until the wallet has scanned far enough to know which of them mined, and
+        // then for a re-plan.
+        let guard = ctx.nu7_guard()?;
+        if guard.is_stranded(&state) {
+            let step = if guard.has_scanned_to_activation() {
+                ZCASHLC_ADVANCE_STEP_REPLAN
+            } else {
+                ZCASHLC_ADVANCE_STEP_REEVALUATE
+            };
+            return Ok(FfiMigrationAdvanceStep::bare(step, None));
+        }
         let next = advance.next();
         Ok(match advance.step() {
             // Both are BARE: neither upstream step names a transaction — Replan is a verdict
@@ -3167,7 +3206,7 @@ pub unsafe extern "C" fn zcashlc_migration_has_overdue_transfers(
         }) else {
             return Ok(false);
         };
-        if state.is_terminal() {
+        if state.is_terminal() || ctx.nu7_guard()?.is_stranded(&state) {
             return Ok(false);
         }
         let targets = dueness_targets(ctx.tip()?, estimated_tip);
@@ -4084,6 +4123,12 @@ pub unsafe extern "C" fn zcashlc_migration_refresh_stale_transfers(
         if expired.is_empty() {
             // Nothing to rebuild: the stored schedule IS current — serve it for re-display.
             return encode_schedule_from_state(&ctx.network, &state, tip);
+        }
+        if ctx.nu7_guard()?.is_behind_activation() {
+            return Err(anyhow!(
+                "the wallet has not synced past NU7 activation, so a rebuilt transfer could not be \
+                 mined; sync first"
+            ));
         }
 
         let mut rng = UnwrapErr(SysRng);
@@ -11085,6 +11130,148 @@ mod tests {
             wallet_transaction_records(&path),
             0,
             "a refused finalization must record nothing: the seam is all-or-nothing"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // ----- runs signed before NU7 (see `crate::migration_nu7`) -----
+
+    /// [`provable_tx_row`]'s due transfer, signed for NU6.3.
+    fn transfer_signed_before_nu7(id: u32, state: MigrationTxState) -> MigrationTransaction {
+        test_transaction_from_parts(
+            MigrationTransferId::new(id),
+            MigrationTxKind::Transfer {
+                crossing: id as usize,
+            },
+            minimal_pczt_bytes_for(BranchId::Nu6_3),
+            Vec::new(),
+            h(3_540_000),
+            h(4_000_000),
+            Some(h(3_400_000)),
+            state,
+            None,
+        )
+    }
+
+    /// [`mark_fixture_scanned_through`], with the block row a real scan leaves at `height`, which
+    /// `block_fully_scanned` reads its answer from.
+    fn scan_fixture_through(path: &std::path::Path, height: u32) {
+        mark_fixture_scanned_through(path, height);
+        let conn = Connection::open(path).expect("the wallet connection opens");
+        conn.execute(
+            "INSERT INTO blocks (height, hash, time, sapling_tree, sapling_commitment_tree_size)
+             VALUES (?1, ?2, 0, ?3, 0)",
+            rusqlite::params![height, &[0u8; 32][..], &[0u8; 1][..]],
+        )
+        .expect("the scanned block inserts");
+    }
+
+    /// The engine would serve this run's due, proved transfer. Whether it mined before activation
+    /// is unknown until the wallet has scanned every block before it, so the run asks for a sync
+    /// until then and for a re-plan after.
+    #[test]
+    fn advance_asks_for_a_sync_and_then_a_replan_when_nu7_stranded_the_run() {
+        let (path, account) = init_delivery_fixture("zcashlc_nu7_stranded_advance");
+        let path_bytes = path.to_str().unwrap().as_bytes();
+        let state = custom_state(
+            MigrationStatus::InProgress,
+            vec![
+                transfer_signed_before_nu7(0, MigrationTxState::Proved),
+                transfer_signed_before_nu7(1, MigrationTxState::Signed),
+            ],
+        );
+        store_fixture_state(&path, &account, &state);
+
+        for (scanned_through, expected) in [
+            (3_500_000, ZCASHLC_ADVANCE_STEP_REEVALUATE),
+            (3_543_403, ZCASHLC_ADVANCE_STEP_REEVALUATE),
+            (3_543_404, ZCASHLC_ADVANCE_STEP_REPLAN),
+            (3_600_000, ZCASHLC_ADVANCE_STEP_REPLAN),
+        ] {
+            scan_fixture_through(&path, scanned_through);
+            let (step, id, targets, next_height, _) = read_advance_step(path_bytes, &account);
+            assert_eq!(step, expected, "scanned through {scanned_through}");
+            assert_eq!((id, next_height), (0, -1), "the step is bare");
+            assert!(targets.is_empty());
+        }
+        assert!(
+            !unsafe {
+                zcashlc_migration_has_overdue_transfers(
+                    path_bytes.as_ptr(),
+                    path_bytes.len(),
+                    account.as_ptr(),
+                    NETWORK_ID_MAINNET,
+                    -1,
+                )
+            },
+            "a run that cannot be delivered owes no delivery"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The executors hold the same line on an instruction that names such a row: proving it is
+    /// skipped, and serving it is refused before the wallet records its inputs as spent.
+    #[test]
+    fn a_transaction_signed_before_nu7_is_neither_proved_nor_served() {
+        let (path, account, mut ctx) = sweep_fixture_ctx("zcashlc_nu7_executors", 3_600_001);
+        let mut state = custom_state(
+            MigrationStatus::InProgress,
+            vec![
+                transfer_signed_before_nu7(0, MigrationTxState::Proved),
+                transfer_signed_before_nu7(1, MigrationTxState::Signed),
+            ],
+        );
+        store_fixture_state(&path, &account, &state);
+
+        let mut prover = RecordingProver { calls: Vec::new() };
+        let ids = [MigrationTransferId::new(1)];
+        let proved = prove_named_rows(&mut ctx, &mut state, &ids, None, |_ctx, state, id| {
+            prove_with_test_prover(&path, &account, &mut prover, state, id)
+        })
+        .expect("a skipped row is not an error");
+        assert_eq!(proved, ProveOutcome::default());
+        assert!(prover.calls.is_empty());
+
+        let err = take_broadcast_error(path.to_str().unwrap().as_bytes(), &account, 0);
+        assert!(
+            err.contains("signed before NU7"),
+            "the refusal must name its cause, got: {err}"
+        );
+        assert_eq!(wallet_transaction_records(&path), 0);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_run_signed_before_nu7_is_not_resumed() {
+        let (path, account, mut ctx) = sweep_fixture_ctx("zcashlc_nu7_resume", 3_600_001);
+        let state = custom_state(
+            MigrationStatus::InProgress,
+            vec![transfer_signed_before_nu7(
+                0,
+                MigrationTxState::AwaitingSignature,
+            )],
+        );
+        store_fixture_state(&path, &account, &state);
+
+        let err = commit_or_resume(&mut ctx, None, true, 0)
+            .expect_err("the stored run must not be re-served for signing")
+            .to_string();
+        assert!(
+            err.starts_with(PLAN_STALE_PREFIX) && err.contains("before NU7"),
+            "got: {err}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_wallet_that_has_not_reached_nu7_signs_no_run() {
+        let (path, _account, mut ctx) = sweep_fixture_ctx("zcashlc_nu7_behind", 3_543_404);
+        let err = commit_or_resume(&mut ctx, None, true, 0)
+            .expect_err("a run signed now could never be mined")
+            .to_string();
+        assert!(
+            err.starts_with(PLAN_STALE_PREFIX) && err.contains("not synced past NU7"),
+            "got: {err}"
         );
         let _ = std::fs::remove_file(&path);
     }

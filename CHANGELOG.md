@@ -95,6 +95,12 @@ Changes are relative to `2.8.0-rc.3`.
 - A transaction created from NU7 on expires 120 blocks after its target height, the same 50 minutes
   as the 40 blocks before it. Durations, reorg-settle depths and single-use transparent address
   checks follow the 25-second blocks.
+- A pool-migration run signs every transaction when it is committed, so one committed before NU7 can
+  no longer be mined. `migrationAdvanceStep(accountUUID:)` answers `.reevaluate` for such a run until
+  the wallet has scanned every block before activation and `.replan` after, and none of its
+  transactions is proved or handed out for broadcast, which would mark its notes as spent until it
+  expires. Committing or resuming one fails with `ZcashError.migrationPlanStale`, as does committing
+  a run from a wallet that has not synced past activation.
 - `ZcashSDK.syncedThresholdBlocks` is 864, which is six hours of 25-second blocks, instead of 288.
 - `estimatedMigrationSecondsPerBlock()` and `estimatedMigrationChainTip()` assume 25 seconds a block,
   not 75, when no rate can be measured.

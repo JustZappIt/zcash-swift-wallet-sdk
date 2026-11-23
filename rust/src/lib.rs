@@ -100,6 +100,7 @@ mod migration;
 mod migration_engine;
 mod migration_finalize;
 mod migration_keystone;
+mod migration_nu7;
 mod migration_plan_cache;
 mod migration_turnstile;
 #[cfg(feature = "slipstream")]

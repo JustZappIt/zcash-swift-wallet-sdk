@@ -211,6 +211,13 @@ and this library adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Every `zcashlc_voting_*` function fails, setting the last error to "Shielded voting is
   unavailable in this build" and returning `NULL` or `-1`. The signatures are unchanged.
 - `zcashlc_set_custom_network` takes no NU7 height, so a custom network never activates NU7.
+- `zcashlc_migration_advance_step` answers REEVALUATE, then REPLAN once the wallet has scanned every
+  block before NU7 activation, for a run that holds a transaction signed before it.
+  `zcashlc_migration_prove_transactions` skips such a transaction,
+  `zcashlc_migration_take_broadcast_transaction` and `zcashlc_migration_take_preparation_by_txid`
+  refuse it, and `zcashlc_migration_has_overdue_transfers` does not count it. The calls that commit
+  or resume a run fail with `MIGRATION_PLAN_STALE` for such a run, and for a wallet whose chain tip
+  is below activation, where `zcashlc_migration_refresh_stale_transfers` fails too.
 - The `zcashlc_voting_*` FFI is compiled again, against the Ironwood (NU6.3)
   dependency stack. It had been gated behind `#[cfg(zcash_voting)]` on the
   grounds that `zcash_voting` could not resolve against the Ironwood `orchard`

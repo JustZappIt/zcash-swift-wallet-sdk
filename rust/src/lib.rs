@@ -35,10 +35,7 @@ use transparent::{
     bundle::{OutPoint, TxOut},
     keys::TransparentKeyScope,
 };
-use zcash_address::{
-    ZcashAddress,
-    unified::{self, Encoding},
-};
+use zcash_address::ZcashAddress;
 use zcash_client_backend::{
     address::Address,
     data_api::{
@@ -86,7 +83,7 @@ use zcash_protocol::{
     consensus::{
         BlockHeight, BranchId, Network,
         Network::{MainNetwork, TestNetwork},
-        NetworkType, NetworkUpgrade, Parameters,
+        NetworkType, NetworkUpgrade, Parameters, pow_target_spacing,
     },
     local_consensus::LocalNetwork,
     memo::MemoBytes,
@@ -510,9 +507,9 @@ pub unsafe extern "C" fn zcashlc_get_account(
         Ok(Box::into_raw(Box::new(
             db_data
                 .get_account(account_uuid)?
-                .map_or(ffi::Account::NOT_FOUND, |account| {
+                .map_or(Ok(ffi::Account::NOT_FOUND), |account| {
                     ffi::Account::from_account(&account, &network)
-                }),
+                })?,
         )))
     });
     unwrap_exc_or_null(res)
@@ -892,8 +889,7 @@ pub unsafe extern "C" fn zcashlc_get_current_address(
             UnifiedAddressRequest::AllAvailableKeys,
         ) {
             Ok(Some(ua)) => {
-                let address_str =
-                    encode_revision_0::<unified::Address>(ua.encode_receiver_preserving(&network));
+                let address_str = ua.encode(&network);
                 Ok(CString::new(address_str).unwrap().into_raw())
             }
             Ok(None) => Err(anyhow!(
@@ -1058,8 +1054,7 @@ pub unsafe extern "C" fn zcashlc_get_next_available_address(
 
         match db_data.get_next_available_address(account_uuid, address_request) {
             Ok(Some((ua, _))) => {
-                let address_str =
-                    encode_revision_0::<unified::Address>(ua.encode_receiver_preserving(&network));
+                let address_str = ua.encode(&network);
                 Ok(CString::new(address_str).unwrap().into_raw())
             }
             Ok(None) => Err(anyhow!(
@@ -4458,8 +4453,14 @@ pub unsafe extern "C" fn zcashlc_tor_lwd_conn_check_single_use_taddr(
         let lwd_conn = unsafe { lwd_conn.as_mut() }
             .ok_or_else(|| anyhow!("A Tor lightwalletd connection is required"))?;
 
+        let cur_height = db_data
+            .chain_height()?
+            .ok_or(SqliteClientError::ChainHeightUnknown)?;
+        // The spacing of the next block, the one an exposed address can next receive in.
+        let block_spacing = pow_target_spacing(&network, cur_height + 1);
+
         // one day's worth of blocks.
-        let max_exposure_depth = (24 * 60 * 60) / 75;
+        let max_exposure_depth = (24 * 60 * 60) / block_spacing.as_secs() as u32;
         let addrs =
             db_data.get_ephemeral_transparent_receivers(account_uuid, max_exposure_depth, true)?;
 
@@ -4473,10 +4474,6 @@ pub unsafe extern "C" fn zcashlc_tor_lwd_conn_check_single_use_taddr(
                     && matches!(meta.exposure(), Exposure::Exposed { .. })
             })
             .min_by_key(|(_, meta)| meta.next_check_time());
-
-        let cur_height = db_data
-            .chain_height()?
-            .ok_or(SqliteClientError::ChainHeightUnknown)?;
 
         let mut found = None;
         if let Some((addr, meta)) = selected_addr_meta {
@@ -4516,7 +4513,7 @@ pub unsafe extern "C" fn zcashlc_tor_lwd_conn_check_single_use_taddr(
                 let offset_blocks = blocks_since_exposure.log2();
                 // Convert the offset in blocks to an offset in seconds; this will always fit in a
                 // u32.
-                let offset_seconds = (offset_blocks * 75.0).round() as u32;
+                let offset_seconds = (offset_blocks * block_spacing.as_secs_f64()).round() as u32;
                 db_data.schedule_next_check(&addr, offset_seconds)?;
             }
         }
@@ -4681,19 +4678,6 @@ pub(crate) fn parse_network(value: u32) -> anyhow::Result<NetworkParams> {
     }
 }
 
-/// zcash_keys encodes unified addresses and viewing keys as ZIP 316 Revision 2, which earlier
-/// SDK releases cannot parse. Without metadata, the Revision 0 encoding holds the same items.
-pub(crate) fn encode_revision_0<T: Encoding>(encoded: String) -> String {
-    match T::decode(&encoded) {
-        Ok((net, _, container)) if container.metadata_items().is_empty() => {
-            T::try_from_items(unified::Revision::R0, container.items_as_parsed().to_vec())
-                .map(|container| container.encode(&net))
-                .unwrap_or(encoded)
-        }
-        _ => encoded,
-    }
-}
-
 /// Converts the given vector into a raw pointer and length.
 ///
 /// # Safety
@@ -4795,4 +4779,3 @@ mod tests {
         );
     }
 }
-

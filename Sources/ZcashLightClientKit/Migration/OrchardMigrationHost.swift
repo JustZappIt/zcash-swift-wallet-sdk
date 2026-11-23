@@ -190,7 +190,7 @@ package actor OrchardMigrationHost {
 
     /// The measured seconds-per-block over the most recently scanned blocks (see
     /// ``ChainTipEstimator/secondsPerBlock()``): the mean of the last up-to-100 consecutive
-    /// header-time deltas, clamped to [5, 150] s, falling back to 75 s (the target spacing) when
+    /// header-time deltas, clamped to [5, 150] s, falling back to 25 s (the target spacing) when
     /// fewer than two samples exist. WALLET-scoped like ``estimatedChainTip()``. A host uses it
     /// to convert wake-up heights into wall-clock OS timers.
     package func estimatedSecondsPerBlock() async throws -> Double {

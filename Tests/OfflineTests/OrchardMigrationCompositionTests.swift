@@ -297,11 +297,11 @@ final class OrchardMigrationCompositionTests: ZcashTestCase {
     /// drives the engine with both targets; there is no opt-out overload any more (it existed for
     /// the kind-filtered lanes, which are gone), so the only way the estimate can be lost HERE is
     /// silently, by reaching the welding as
-    /// `nil`. Pins the exact projected value rather than just non-nil: one sample 150 s (two 75 s
+    /// `nil`. Pins the exact projected value rather than just non-nil: one sample 50 s (two 25 s
     /// target-spacing blocks) before the frozen clock projects to height + 2, which neither a
     /// dropped estimate nor a wall-clock leak can produce.
     func testAdvanceStepPassesTheProjectedTipEstimateToTheWelding() async throws {
-        let sampleTime = referenceDate.addingTimeInterval(-150)
+        let sampleTime = referenceDate.addingTimeInterval(-50)
         welding.migrationBlockRateSamplesWindowReturnValue = [
             MigrationBlockRateSample(height: 3_000_000, unixTime: Int64(sampleTime.timeIntervalSince1970))
         ]
@@ -316,7 +316,7 @@ final class OrchardMigrationCompositionTests: ZcashTestCase {
         XCTAssertEqual(
             received.estimatedTip,
             3_000_002,
-            "the advance step must carry the tip projected at the actor's injected clock (height + floor(150/75))"
+            "the advance step must carry the tip projected at the actor's injected clock (height + floor(50/25))"
         )
     }
 

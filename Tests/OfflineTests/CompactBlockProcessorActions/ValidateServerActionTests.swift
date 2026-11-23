@@ -15,6 +15,9 @@ final class ValidateServerActionTests: ZcashTestCase {
     var underlyingNetwork: ZcashNetwork?
     var underlyingSaplingActivationHeight: BlockHeight?
     var underlyingConsensusBranchID = ""
+    var underlyingBlockHeight = 2
+    var underlyingLocalBranchID: ConsensusBranchID = -1026109260
+    var underlyingIronwoodTree = ""
 
     override func setUp() {
         super.setUp()
@@ -24,6 +27,9 @@ final class ValidateServerActionTests: ZcashTestCase {
         underlyingNetwork = nil
         underlyingSaplingActivationHeight = nil
         underlyingConsensusBranchID = "c2d6d0b4"
+        underlyingBlockHeight = 2
+        underlyingLocalBranchID = -1026109260
+        underlyingIronwoodTree = ""
     }
 
     func testValidateServerAction_NextAction() async throws {
@@ -181,6 +187,46 @@ final class ValidateServerActionTests: ZcashTestCase {
         }
     }
 
+    func testValidateServerAction_AcceptsAnNU7Server() async throws {
+        setUpMainnetServer(at: 3_543_405, branchID: "77190ad9", ironwoodTree: "000000")
+
+        let nextContext = try await setupAction().run(with: ActionContextMock.default()) { _ in }
+
+        XCTAssertTrue(nextContext.checkStateIs(.fetchUTXO) == .true)
+    }
+
+    func testValidateServerAction_RejectsAServerThatMissedNU7() async throws {
+        setUpMainnetServer(at: 3_543_405, branchID: "37a5165b", ironwoodTree: "000000")
+
+        do {
+            _ = try await setupAction().run(with: ActionContextMock()) { _ in }
+            XCTFail("A server still on the NU6.3 branch is expected to be rejected.")
+        } catch let ZcashError.compactBlockProcessorWrongConsensusBranchId(expected, found) {
+            XCTAssertEqual(expected, ZcashSDK.nu7ConsensusBranchID)
+            XCTAssertEqual(found, ZcashSDK.nu63ConsensusBranchID)
+        }
+    }
+
+    /// The Ironwood probe outlives the branch ID of the upgrade that introduced the pool.
+    func testValidateServerAction_RejectsAnNU7ServerWithoutIronwoodData() async throws {
+        setUpMainnetServer(at: 3_543_405, branchID: "77190ad9", ironwoodTree: "")
+
+        do {
+            _ = try await setupAction().run(with: ActionContextMock()) { _ in }
+            XCTFail("A server that serves no Ironwood tree state is expected to be rejected.")
+        } catch ZcashError.compactBlockProcessorServerMissingIronwoodSupport {
+        }
+    }
+
+    private func setUpMainnetServer(at height: BlockHeight, branchID: String, ironwoodTree: String) {
+        underlyingChainName = "main"
+        underlyingNetworkType = .mainnet
+        underlyingConsensusBranchID = branchID
+        underlyingBlockHeight = height
+        underlyingLocalBranchID = ZcashSDK.nu7ConsensusBranchID
+        underlyingIronwoodTree = ironwoodTree
+    }
+
     private func setupAction() -> ValidateServerAction {
         let network = underlyingNetwork ?? ZcashNetworkBuilder.network(for: underlyingNetworkType)
         let config: CompactBlockProcessor.Configuration = .standard(
@@ -188,19 +234,22 @@ final class ValidateServerActionTests: ZcashTestCase {
         )
 
         let rustBackendMock = ZcashRustBackendWeldingMock()
-        rustBackendMock.consensusBranchIdForHeightClosure = { height in
-            XCTAssertEqual(height, 2, "")
-            return -1026109260
+        rustBackendMock.consensusBranchIdForHeightClosure = { [underlyingBlockHeight, underlyingLocalBranchID] height in
+            XCTAssertEqual(height, Int32(underlyingBlockHeight), "")
+            return underlyingLocalBranchID
         }
 
         let lightWalletdInfoMock = LightWalletdInfoMock()
         lightWalletdInfoMock.underlyingConsensusBranchID = underlyingConsensusBranchID
         lightWalletdInfoMock.underlyingSaplingActivationHeight = UInt64(underlyingSaplingActivationHeight ?? config.saplingActivation)
-        lightWalletdInfoMock.underlyingBlockHeight = 2
+        lightWalletdInfoMock.underlyingBlockHeight = UInt64(underlyingBlockHeight)
         lightWalletdInfoMock.underlyingChainName = underlyingChainName
 
         let serviceMock = LightWalletServiceMock()
         serviceMock.getInfoModeReturnValue = lightWalletdInfoMock
+        var treeState = TreeState()
+        treeState.ironwoodTree = underlyingIronwoodTree
+        serviceMock.getTreeStateModeReturnValue = treeState
 
         mockContainer.mock(type: ZcashRustBackendWelding.self, isSingleton: true) { _ in rustBackendMock }
         mockContainer.mock(type: LightWalletService.self, isSingleton: true) { _ in serviceMock }

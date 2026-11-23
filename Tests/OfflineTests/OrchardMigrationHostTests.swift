@@ -431,8 +431,8 @@ final class OrchardMigrationHostTests: ZcashTestCase {
     /// holds if the shared tip-estimation helper received the fake `now`.
     func testEstimatedChainTipProjectsFromSamplesAtTheInjectedClock() async throws {
         let welding = ZcashRustBackendWeldingMock()
-        // One sample 150 s (two 75 s fallback-spacing blocks) before the frozen clock.
-        let sampleTime = referenceDate.addingTimeInterval(-150)
+        // One sample 50 s (two 25 s fallback-spacing blocks) before the frozen clock.
+        let sampleTime = referenceDate.addingTimeInterval(-50)
         welding.migrationBlockRateSamplesWindowReturnValue = [
             MigrationBlockRateSample(height: 3_000_000, unixTime: Int64(sampleTime.timeIntervalSince1970))
         ]
@@ -440,7 +440,7 @@ final class OrchardMigrationHostTests: ZcashTestCase {
 
         let estimated = try await host.estimatedChainTip()
 
-        XCTAssertEqual(estimated, 3_000_002, "height + floor(150 / 75) at the injected clock")
+        XCTAssertEqual(estimated, 3_000_002, "height + floor(50 / 25) at the injected clock")
     }
 
     /// With no samples at all, `estimatedChainTip()` falls back to the max SCANNED height, and
@@ -466,7 +466,7 @@ final class OrchardMigrationHostTests: ZcashTestCase {
     }
 
     /// `estimatedSecondsPerBlock()` is the same shared projection's other half: the measured mean
-    /// over the samples, with the 75 s fallback under two samples.
+    /// over the samples, with the 25 s fallback under two samples.
     func testEstimatedSecondsPerBlockMeasuresTheSamplesAndFallsBack() async throws {
         let welding = ZcashRustBackendWeldingMock()
         let base = Int64(referenceDate.timeIntervalSince1970)

@@ -14,6 +14,8 @@ Changes are relative to `2.8.0-rc.3`.
   the address has expired, or would expire before the transaction does. Addresses and viewing keys
   the SDK returns are still Revision 0 encodings.
 
+- `ZcashSDK.nu7ConsensusBranchID` is the consensus branch ID of NU7, `0x77190ad9`.
+
 - The shielded voting surface (`VotingRustBackend`, the public `Voting*` types,
   `PirSnapshotResolver`/`PirSnapshotProbing`/`HTTPPirSnapshotProbe`, and the
   `zcashlc_voting_*` FFI) is restored on the Ironwood (NU6.3) stack, having been
@@ -81,14 +83,21 @@ Changes are relative to `2.8.0-rc.3`.
 
 ## Changed
 
-- The Rust core builds against the librustzcash NU7 pre-releases (`zcash_protocol` 0.11.0-pre.0).
-  Testnet transactions from block 4,465,026 on use consensus branch ID `0x77190ad9`; a build
-  without this change signs them with the NU6.3 ID, which lightwalletd rejects. Mainnet has no NU7
-  activation height and is unchanged.
-- The first open of a wallet database migrates it to the `zcash_client_sqlite` 0.23 schema. A build
-  without this change cannot open a migrated database.
-- Every `VotingRustBackend` call throws `VotingRustBackendError.rustError`, because `zcash_voting`
-  has no release for these crates.
+- The Rust core builds against the librustzcash NU7 releases (`zcash_protocol` 0.11.0,
+  `zcash_client_backend` 0.25.0, `zcash_client_sqlite` 0.23.0, `pczt` 0.10.0), which know NU7's
+  activation heights (mainnet 3,543,405, testnet 4,465,026) and consensus branch ID, `0x77190ad9`. A
+  build without them stops syncing at activation, where the branch ID it expects no longer matches
+  the server's, and signs transactions that nodes refuse.
+- The first open of a wallet database migrates it to the `zcash_client_sqlite` 0.23 schema. Going
+  back to a build without this change afterwards is not supported.
+- Every `VotingRustBackend` call throws `VotingRustBackendError.rustError`: `zcash_voting` 3.0.0, the
+  release the voting API is written against, predates these crates.
+- A transaction created from NU7 on expires 120 blocks after its target height, the same 50 minutes
+  as the 40 blocks before it. Durations, reorg-settle depths and single-use transparent address
+  checks follow the 25-second blocks.
+- `ZcashSDK.syncedThresholdBlocks` is 864, which is six hours of 25-second blocks, instead of 288.
+- `estimatedMigrationSecondsPerBlock()` and `estimatedMigrationChainTip()` assume 25 seconds a block,
+  not 75, when no rate can be measured.
 
 - Voting is pinned to `zcash_voting = "=3.0.0"` (exactly; a non-`=` requirement resolves to
   1.0.0). The 2.0 family made the PIR layout an explicit client/server handshake, so
@@ -190,7 +199,12 @@ Changes are relative to `2.8.0-rc.3`.
 
 - Server validation checks that the server serves Ironwood data whenever Ironwood is active at the
   server's tip, rather than only while the server reports the NU6.3 branch ID, so it keeps checking
-  testnet servers after NU7.
+  servers after NU7.
+
+- The Rust core's TLS and HTTP/2 dependencies are updated to `rustls-webpki` 0.103.16 and
+  `webpki-roots` 1.0.11, which no longer trust the compromised eMudhra certificate authorities
+  (RUSTSEC-2026-0381, RUSTSEC-2026-0382), and to `h2` 0.4.20, which closes a connection whose server
+  floods it with small DATA frames.
 
 - Transactions created from both ordinary proposals and finalized PCZTs are now returned for
   broadcast from the wallet store instead of being reconstructed from `v_transactions`. If that

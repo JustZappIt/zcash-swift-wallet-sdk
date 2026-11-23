@@ -6,7 +6,6 @@ use std::ptr;
 use anyhow::{Context, anyhow};
 use bytes::Bytes;
 use transparent::address::TransparentAddress;
-use zcash_address::unified;
 use zcash_client_backend::{address::UnifiedAddress, data_api, encoding::AddressCodec as _};
 use zcash_client_sqlite::AccountUuid;
 use zcash_protocol::{consensus::Parameters, value::ZatBalance};
@@ -46,9 +45,21 @@ impl Account {
     pub(crate) fn from_account(
         account: &impl zcash_client_backend::data_api::Account<AccountId = AccountUuid>,
         params: &impl zcash_protocol::consensus::Parameters,
-    ) -> Self {
+    ) -> anyhow::Result<Self> {
         let derivation = account.source().key_derivation();
-        Account {
+        // Encoded before anything below is handed over as a raw pointer, so that a key that cannot
+        // be encoded leaks nothing.
+        let (ufvk, uivk) = account
+            .ufvk()
+            .map(|ufvk| {
+                anyhow::Ok((
+                    ufvk.encode(params)?,
+                    ufvk.to_unified_incoming_viewing_key().encode(params)?,
+                ))
+            })
+            .transpose()?
+            .unzip();
+        Ok(Account {
             uuid_bytes: account.id().expose_uuid().into_bytes(),
             account_name: account.name().map_or(ptr::null_mut(), |name| {
                 CString::new(name).unwrap().into_raw()
@@ -59,16 +70,9 @@ impl Account {
                 .map_or(ptr::null_mut(), |s| CString::new(s).unwrap().into_raw()),
             seed_fingerprint: derivation.map_or([0u8; 32], |d| d.seed_fingerprint().to_bytes()),
             hd_account_index: derivation.map_or(u32::MAX, |d| d.account_index().into()),
-            ufvk: account.ufvk().map_or(ptr::null_mut(), |ufvk| {
-                let encoded = crate::encode_revision_0::<unified::Ufvk>(ufvk.encode(params));
-                CString::new(encoded).unwrap().into_raw()
-            }),
-            uivk: account.ufvk().map_or(ptr::null_mut(), |ufvk| {
-                let uivk = ufvk.to_unified_incoming_viewing_key();
-                let encoded = crate::encode_revision_0::<unified::Uivk>(uivk.encode(params));
-                CString::new(encoded).unwrap().into_raw()
-            }),
-        }
+            ufvk: ufvk.map_or(ptr::null_mut(), |s| CString::new(s).unwrap().into_raw()),
+            uivk: uivk.map_or(ptr::null_mut(), |s| CString::new(s).unwrap().into_raw()),
+        })
     }
 }
 
@@ -1149,9 +1153,7 @@ impl Address {
         address: UnifiedAddress,
         diversifier_index: DiversifierIndex,
     ) -> Self {
-        let address_str = crate::encode_revision_0::<unified::Address>(
-            address.encode_receiver_preserving(network),
-        );
+        let address_str = address.encode(network);
         Self {
             address: CString::new(address_str).unwrap().into_raw(),
             diversifier_index_bytes: *diversifier_index.as_bytes(),

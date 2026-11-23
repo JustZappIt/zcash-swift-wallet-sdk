@@ -27,26 +27,27 @@ final class ChainTipEstimatorTests: XCTestCase {
     // MARK: - Constants
 
     /// Pins the constants -- a regression here is a silent behavior change, not a cosmetic one.
-    /// The clamps and the fallback still mirror the Android SDK's estimator; the window is
+    /// The clamps still mirror the Android SDK's estimator, the fallback is NU7's target spacing,
+    /// and the window is
     /// DELIBERATELY diverged from Android's 100 (absence-scale sampling -- see the type doc), and
     /// a change to any of these must be a decision, not drift.
     func testConstants() {
         XCTAssertEqual(ChainTipEstimator.sampleWindow, 1000)
         XCTAssertEqual(ChainTipEstimator.minSecondsPerBlock, 5)
         XCTAssertEqual(ChainTipEstimator.maxSecondsPerBlock, 150)
-        XCTAssertEqual(ChainTipEstimator.fallbackSecondsPerBlock, 75)
+        XCTAssertEqual(ChainTipEstimator.fallbackSecondsPerBlock, 25)
     }
 
     // MARK: - secondsPerBlock(): fallback
 
     func testSecondsPerBlockFallsBackWithNoSamples() {
         let estimator = ChainTipEstimator(samples: [])
-        XCTAssertEqual(estimator.secondsPerBlock(), 75)
+        XCTAssertEqual(estimator.secondsPerBlock(), 25)
     }
 
     func testSecondsPerBlockFallsBackWithExactlyOneSample() {
         let estimator = ChainTipEstimator(samples: [s(1_000_000, 1_700_000_000)])
-        XCTAssertEqual(estimator.secondsPerBlock(), 75)
+        XCTAssertEqual(estimator.secondsPerBlock(), 25)
     }
 
     /// Header times are miner-supplied and can regress; a window whose time span fails to advance
@@ -56,15 +57,15 @@ final class ChainTipEstimatorTests: XCTestCase {
         let stalled = ChainTipEstimator(samples: [s(1_000_000, 1_700_000_000), s(1_000_001, 1_700_000_000)])
         let backward = ChainTipEstimator(samples: [s(1_000_000, 1_700_000_000), s(1_000_001, 1_699_999_000)])
 
-        XCTAssertEqual(stalled.secondsPerBlock(), 75)
-        XCTAssertEqual(backward.secondsPerBlock(), 75)
+        XCTAssertEqual(stalled.secondsPerBlock(), 25)
+        XCTAssertEqual(backward.secondsPerBlock(), 25)
     }
 
     /// A hand-built window spanning no height (the DB cannot produce one -- height is the primary
     /// key) still answers the fallback rather than dividing by zero.
     func testSecondsPerBlockFallsBackWhenTheHeightSpanIsZero() {
         let estimator = ChainTipEstimator(samples: [s(1_000_000, 1_700_000_000), s(1_000_000, 1_700_000_060)])
-        XCTAssertEqual(estimator.secondsPerBlock(), 75)
+        XCTAssertEqual(estimator.secondsPerBlock(), 25)
     }
 
     // MARK: - secondsPerBlock(): the span
@@ -237,15 +238,15 @@ final class ChainTipEstimatorTests: XCTestCase {
 
     // MARK: - estimatedTip(now:): floor math
 
-    /// `elapsed / secondsPerBlock()` is FLOORED, not rounded: 200 s elapsed at 75 s/block
-    /// (fallback, one sample) is 2.66\u{2026} blocks -- floor gives 2, whereas rounding would give 3.
+    /// `elapsed / secondsPerBlock()` is FLOORED, not rounded: 70 s elapsed at 25 s/block
+    /// (fallback, one sample) is 2.8 blocks -- floor gives 2, whereas rounding would give 3.
     func testEstimatedTipFloorsThePartialBlockRatherThanRounding() {
         let latest = s(2_000_000, Int64(referenceDate.timeIntervalSince1970))
         let estimator = ChainTipEstimator(samples: [latest])
 
-        let tip = estimator.estimatedTip(now: referenceDate.addingTimeInterval(200))
+        let tip = estimator.estimatedTip(now: referenceDate.addingTimeInterval(70))
 
-        XCTAssertEqual(tip, 2_000_002, "floor(200 / 75) == 2, not round(200 / 75) == 3")
+        XCTAssertEqual(tip, 2_000_002, "floor(70 / 25) == 2, not round(70 / 25) == 3")
     }
 
     /// An elapsed duration that divides the block rate exactly still floors correctly (no
@@ -254,9 +255,9 @@ final class ChainTipEstimatorTests: XCTestCase {
         let latest = s(2_000_000, Int64(referenceDate.timeIntervalSince1970))
         let estimator = ChainTipEstimator(samples: [latest])
 
-        let tip = estimator.estimatedTip(now: referenceDate.addingTimeInterval(150))
+        let tip = estimator.estimatedTip(now: referenceDate.addingTimeInterval(50))
 
-        XCTAssertEqual(tip, 2_000_002, "exactly 2 whole blocks at the 75 s fallback rate")
+        XCTAssertEqual(tip, 2_000_002, "exactly 2 whole blocks at the 25 s fallback rate")
     }
 
     // MARK: - estimatedTip(now:): negative elapsed clamps to zero

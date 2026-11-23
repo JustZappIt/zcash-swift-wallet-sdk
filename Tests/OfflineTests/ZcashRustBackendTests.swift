@@ -66,6 +66,22 @@ class ZcashRustBackendTests: XCTestCase {
         } catch { }
     }
 
+    /// Server validation compares this with the branch ID the server reports, so a core that does
+    /// not know an upgrade cannot sync past it.
+    func testConsensusBranchIdChangesAtNU7Activation() throws {
+        let activations: [(NetworkType, Int32)] = [(.mainnet, 3_543_405), (.testnet, 4_465_026)]
+
+        for (networkType, activation) in activations {
+            let backend = ZcashRustBackend.makeForTests(
+                fsBlockDbRoot: Environment.uniqueTestTempDirectory,
+                networkType: networkType
+            )
+
+            XCTAssertEqual(try backend.consensusBranchIdFor(height: activation - 1), ZcashSDK.nu63ConsensusBranchID)
+            XCTAssertEqual(try backend.consensusBranchIdFor(height: activation), ZcashSDK.nu7ConsensusBranchID)
+        }
+    }
+
     func testDecryptAndStoreTransactionThrowsOnMalformedTransaction() async throws {
         let dbInit = try await rustBackend.initDataDb(seed: nil)
 

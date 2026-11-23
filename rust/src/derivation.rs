@@ -247,10 +247,11 @@ pub unsafe extern "C" fn zcashlc_is_valid_sapling_extended_spending_key(
         let network = parse_network(network_id)?;
         let extsk = unsafe { CStr::from_ptr(extsk).to_str()? };
 
-        Ok(
-            decode_extended_spending_key(network.hrp_sapling_extended_spending_key(), extsk)
-                .is_ok(),
+        Ok(decode_extended_spending_key(
+            zcash_keys::constants::hrp_sapling_extended_spending_key(network.network_type()),
+            extsk,
         )
+        .is_ok())
     });
     unwrap_exc_or(res, false)
 }
@@ -264,17 +265,16 @@ pub unsafe extern "C" fn zcashlc_is_valid_sapling_extended_spending_key(
 /// - The memory referenced by `key` must not be mutated for the duration of the function call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zcashlc_is_valid_viewing_key(key: *const c_char, network_id: u32) -> bool {
-    let res =
-        catch_panic(|| {
-            let network = parse_network(network_id)?;
-            let vkstr = unsafe { CStr::from_ptr(key).to_str()? };
+    let res = catch_panic(|| {
+        let network = parse_network(network_id)?;
+        let vkstr = unsafe { CStr::from_ptr(key).to_str()? };
 
-            Ok(decode_extended_full_viewing_key(
-                network.hrp_sapling_extended_full_viewing_key(),
-                vkstr,
-            )
-            .is_ok())
-        });
+        Ok(decode_extended_full_viewing_key(
+            zcash_keys::constants::hrp_sapling_extended_full_viewing_key(network.network_type()),
+            vkstr,
+        )
+        .is_ok())
+    });
     unwrap_exc_or(res, false)
 }
 
@@ -378,10 +378,10 @@ pub unsafe extern "C" fn zcashlc_spending_key_to_full_viewing_key(
 ) -> *mut c_char {
     let res = catch_panic(|| {
         let network = parse_network(network_id)?;
-        unsafe { decode_usk(usk_ptr, usk_len) }.map(|usk| {
+        unsafe { decode_usk(usk_ptr, usk_len) }.and_then(|usk| {
             let ufvk = usk.to_unified_full_viewing_key();
-            let encoded = crate::encode_revision_0::<unified::Ufvk>(ufvk.encode(&network));
-            CString::new(encoded).unwrap().into_raw()
+            let encoded = ufvk.encode(&network)?;
+            Ok(CString::new(encoded).unwrap().into_raw())
         })
     });
     unwrap_exc_or_null(res)

@@ -152,6 +152,9 @@ public enum ZcashSDK {
     /// silently at the next network upgrade the way a copied literal does.
     public static let nu63ConsensusBranchID: ConsensusBranchID = 0x37a5_165b
 
+    /// The consensus branch ID of NU7 (ZIP 259).
+    public static let nu7ConsensusBranchID: ConsensusBranchID = 0x7719_0ad9
+
     /// The number of zatoshi that equal 1 ZEC.
     public static let zatoshiPerZEC: BlockHeight = 100_000_000
 
@@ -225,8 +228,9 @@ public enum ZcashSDK {
     // swiftlint:disable:next force_unwrapping
     public static let outputParamFileURL = URL(string: cloudParameterURL)!.appendingPathComponent(outputParamFilename)
 
-    /// A constant that helps determine if a server’s chain tip is so far away from the estimated height that we consider the server out of sync
-    public static let syncedThresholdBlocks = UInt64(288)
+    /// A constant that helps determine if a server’s chain tip is so far away from the estimated height that we consider the server out of sync:
+    /// six hours of NU7's 25-second blocks.
+    public static let syncedThresholdBlocks = UInt64(864)
 }
 
 public protocol NetworkConstants {

@@ -832,7 +832,7 @@ public protocol Synchronizer: AnyObject {
     func estimatedMigrationChainTip() async throws -> BlockHeight
 
     /// The measured seconds-per-block over the most recently scanned blocks: the mean of the last
-    /// up-to-100 consecutive header-time deltas, clamped to [5, 150] s, falling back to 75 s (the
+    /// up-to-100 consecutive header-time deltas, clamped to [5, 150] s, falling back to 25 s (the
     /// target spacing) when fewer than two samples exist. Use it to convert
     /// ``migrationSyncWakeups(accountUUID:)`` heights into wall-clock OS timers. WALLET-scoped
     /// like ``estimatedMigrationChainTip()`` — the measurement reads the shared blocks table, so

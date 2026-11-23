@@ -29,8 +29,8 @@ import Foundation
 /// height distance instead of counting rows.
 ///
 /// THE WINDOW IS ABSENCE-SCALED. The rate is extrapolated across app-dead gaps measured in hours,
-/// so the sample span must cover hours: ``sampleWindow`` is 1000 blocks (~21 h at target spacing;
-/// ~6–9 h on a burst-fast testnet). The prior 100-block window (~2 h at target, and as little as
+/// so the sample span must cover hours: ``sampleWindow`` is 1000 blocks (~7 h at target spacing).
+/// The prior 100-block window (~2 h at the 75-second target of the time, and as little as
 /// ~30 min on a fast chain) measured whatever regime the chain happened to be in right before
 /// sleep and projected it across the whole night — in the field incident the pre-sleep half hour
 /// ran ~20 s/block while the night averaged 31 s/block, an error the span statistic alone cannot
@@ -48,9 +48,9 @@ struct ChainTipEstimator {
     static let minSecondsPerBlock: Double = 5
     /// The upper sanity clamp on the final span rate, in seconds (Android parity: 150).
     static let maxSecondsPerBlock: Double = 150
-    /// The seconds-per-block assumed when no rate can be measured (Android parity: 75 — the
-    /// Zcash target block spacing).
-    static let fallbackSecondsPerBlock: Double = 75
+    /// The seconds-per-block assumed when no rate can be measured: the target block spacing from
+    /// NU7, which both public networks are past.
+    static let fallbackSecondsPerBlock: Double = 25
 
     /// The `(height, header time)` samples, ascending by height (the order the welding returns).
     private let samples: [MigrationBlockRateSample]

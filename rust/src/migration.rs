@@ -88,10 +88,12 @@ use zcash_client_sqlite::pool_migration::orchard_ironwood::{
     Error as PoolMigrationStoreError, PoolMigrations,
 };
 use zcash_client_sqlite::util::SystemClock;
+use zcash_primitives::transaction::builder::default_tx_expiry_delta;
 use zcash_protocol::consensus::{
-    BLOCKS_PER_HOUR, BlockHeight, Network, NetworkUpgrade, Parameters,
+    BlockHeight, BranchId, Network, NetworkUpgrade, Parameters, target_time_between,
 };
 use zcash_protocol::value::Zatoshis;
+use zcash_protocol::zip318::BlockSpacing;
 use zcash_protocol::{PoolType, ShieldedPool, TxId};
 
 use zcash_pool_migration::engine::{
@@ -786,20 +788,19 @@ fn schedule_rows(
     Ok(rows)
 }
 
-/// The schedule's duration in hours, measured from `now` — the same reference height the
-/// encoder stamps into each row's `anchor_height` (`now_reference`) — to the LAST scheduled
-/// broadcast (#1806: was the first-to-last broadcast span, which structurally excluded the wait
-/// until the first transfer fires). Empty schedule, or every height at/behind `now`, is `0`
-/// (saturating, never underflows).
+/// The schedule's duration in hours of target time (75-second blocks before NU7, 25-second ones
+/// from it), measured from `now` — the same reference height the encoder stamps into each row's
+/// `anchor_height` (`now_reference`) — to the LAST scheduled broadcast (#1806: was the
+/// first-to-last broadcast span, which structurally excluded the wait until the first transfer
+/// fires). Empty schedule, or every height at/behind `now`, is `0`.
 fn estimated_duration_hours(
+    network: &NetworkParams,
     broadcast_heights: impl Iterator<Item = BlockHeight>,
     now: BlockHeight,
 ) -> u32 {
-    let now = u32::from(now);
-    broadcast_heights
-        .map(u32::from)
-        .max()
-        .map_or(0, |max| max.saturating_sub(now) / BLOCKS_PER_HOUR)
+    broadcast_heights.max().map_or(0, |max| {
+        u32::try_from(target_time_between(network, now, max).as_secs() / 3600).unwrap_or(u32::MAX)
+    })
 }
 
 /// The number of preparation transactions a plan commits (across all layers). Delegates to the
@@ -908,6 +909,7 @@ fn preparation_steps_from_state(state: &MigrationState) -> Vec<FfiMigrationPrepa
 /// installed at proving time, so the field now carries the "now" height the platform's duration
 /// math measures waits from — it is NOT a commitment-tree anchor.
 fn encode_schedule_from_plan(
+    network: &NetworkParams,
     plan: &MigrationPlan,
     now_reference: BlockHeight,
     plan_handle: migration_plan_cache::PlanHandle,
@@ -930,6 +932,7 @@ fn encode_schedule_from_plan(
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     let estimated = estimated_duration_hours(
+        network,
         plan.schedule().iter().map(|e| e.broadcast_height()),
         now_reference,
     );
@@ -983,14 +986,13 @@ fn stored_transfers(state: &MigrationState) -> Vec<&MigrationTransaction> {
 /// `now` to the LATEST stored `scheduled_height` — the state-side counterpart of
 /// [`estimated_duration_hours`], used by the state-encoded schedule DTO
 /// ([`encode_schedule_from_state`]) to compute the value the platform displays. Empty, or every
-/// height at/behind `now`, is `0` (saturating, never underflows).
-fn stored_duration_hours(transfers: &[&MigrationTransaction], now: BlockHeight) -> u32 {
-    let now = u32::from(now);
-    transfers
-        .iter()
-        .map(|t| u32::from(t.scheduled_height()))
-        .max()
-        .map_or(0, |max| max.saturating_sub(now) / BLOCKS_PER_HOUR)
+/// height at/behind `now`, is `0`.
+fn stored_duration_hours(
+    network: &NetworkParams,
+    transfers: &[&MigrationTransaction],
+    now: BlockHeight,
+) -> u32 {
+    estimated_duration_hours(network, transfers.iter().map(|t| t.scheduled_height()), now)
 }
 
 /// Marshal the STORED run's full transfer subset into the platform's schedule DTO — the
@@ -1004,11 +1006,12 @@ fn stored_duration_hours(transfers: &[&MigrationTransaction], now: BlockHeight) 
 /// backed by durable, already-committed state, not by a cached proposal, and the commit-shaped
 /// calls resume that stored state without consulting a handle.
 fn encode_schedule_from_state(
+    network: &NetworkParams,
     state: &MigrationState,
     now_reference: BlockHeight,
 ) -> anyhow::Result<*mut FfiMigrationSchedule> {
     let mut transfers = stored_transfers(state);
-    let estimated = stored_duration_hours(&transfers, now_reference);
+    let estimated = stored_duration_hours(network, &transfers, now_reference);
     transfers.sort_by_key(|t| t.scheduled_height());
     let rows = transfers
         .into_iter()
@@ -1561,12 +1564,6 @@ fn ceremony_preparation_pick(
 
 // ----- progress derivation (pure; unit-tested) -----
 
-/// The fallback bound (blocks past `recorded_at_height`) an unmined immediate run is treated as
-/// pending until, when the wallet database does not know (or no longer knows) the transaction's
-/// real expiry height: the typical wallet transaction-expiry delta, so a run that the wallet's own
-/// history never corroborates does not linger forever before the banner re-offers.
-const IMMEDIATE_RUN_FALLBACK_EXPIRY_DELTA: u32 = 40;
-
 /// An immediate-run row resolved against the wallet database (see [`resolve_immediate_run`]),
 /// pre-computed by the caller so [`immediate_run_pending`] stays pure and unit-testable without a
 /// wallet database.
@@ -1583,12 +1580,13 @@ struct ImmediateRunLookup {
 
 impl ImmediateRunLookup {
     /// The height beyond which this run, if still unmined, is treated as expired: the wallet's own
-    /// recorded expiry when known, otherwise the fallback delta past the record height.
-    fn expiry_bound(&self) -> BlockHeight {
+    /// recorded expiry when the wallet database knows it, otherwise the default transaction-expiry
+    /// delta past the record height, so a run that the wallet's own history never corroborates does
+    /// not linger forever before the banner re-offers.
+    fn expiry_bound(&self, network: &NetworkParams) -> BlockHeight {
         self.expiry_height.unwrap_or_else(|| {
-            BlockHeight::from(
-                u32::from(self.recorded_at_height) + IMMEDIATE_RUN_FALLBACK_EXPIRY_DELTA,
-            )
+            let built_for = BranchId::for_height(network, target_from_tip(self.recorded_at_height));
+            self.recorded_at_height + default_tx_expiry_delta(built_for)
         })
     }
 }
@@ -1634,8 +1632,12 @@ fn active_run_progress(state: &MigrationState) -> (u32, u32, Option<BlockHeight>
 /// record height — see [`ImmediateRunLookup::expiry_bound`]). A mined run is CONSUMED (the sweep
 /// zeroed the balance; nothing to report) and an expired unmined one is ignored (the banner
 /// re-offers) — both report NO progress.
-fn immediate_run_pending(run: &ImmediateRunLookup, tip: BlockHeight) -> bool {
-    run.mined_height.is_none() && tip <= run.expiry_bound()
+fn immediate_run_pending(
+    network: &NetworkParams,
+    run: &ImmediateRunLookup,
+    tip: BlockHeight,
+) -> bool {
+    run.mined_height.is_none() && tip <= run.expiry_bound(network)
 }
 
 /// The amount a stored transfer CROSSES into Ironwood, or `None` for a preparation transaction
@@ -2596,14 +2598,18 @@ fn drive_advance(
     estimated_tip: i64,
 ) -> anyhow::Result<Advance> {
     let targets = dueness_targets(ctx.tip()?, estimated_tip);
+    let spacing = BlockSpacing::for_network(&ctx.network);
+    // In reference blocks, so that the depth keeps its length in time from NU7.
+    let settle_depth = ReorgSettleDepth::new(
+        zcash_pool_migration::scheduling::PROVABLE_ANCHOR_DEPTH
+            * spacing.blocks_per_reference_block(targets.scanned()),
+    );
     let mut store = account_store(&ctx.wallet, ctx.account, &mut ctx.store_conn)?;
     advance_migration(
         &mut store,
         state,
         targets,
-        &AdvanceConfig::new(ReorgSettleDepth::new(
-            zcash_pool_migration::scheduling::PROVABLE_ANCHOR_DEPTH,
-        )),
+        &AdvanceConfig::new(settle_depth, spacing),
         // librustzcash #2910: re-spreading a missed broadcast schedule draws fresh
         // inter-broadcast gaps, so advancing needs entropy.
         &mut UnwrapErr(SysRng),
@@ -2757,7 +2763,7 @@ pub unsafe extern "C" fn zcashlc_migration_progress(
         let tip = ctx.tip()?;
         let run = resolve_immediate_run(&ctx.store_conn, row, tip)
             .map_err(|e| anyhow!("wallet transaction lookup failed: {e}"))?;
-        let value = if immediate_run_pending(&run, tip) {
+        let value = if immediate_run_pending(&ctx.network, &run, tip) {
             FfiMigrationProgress {
                 is_present: true,
                 completed_transfers: 0,
@@ -3562,7 +3568,7 @@ pub unsafe extern "C" fn zcashlc_migration_propose_transfers(
         let mut ctx = unsafe { open(db_data, db_data_len, account_uuid_bytes, network_id)? };
         match plan_and_cache(&mut ctx, false)? {
             Some((plan, reference_height, handle)) => {
-                encode_schedule_from_plan(&plan, reference_height, handle)
+                encode_schedule_from_plan(&ctx.network, &plan, reference_height, handle)
             }
             None => Ok(encode_empty_schedule()),
         }
@@ -3996,7 +4002,7 @@ pub unsafe extern "C" fn zcashlc_migration_restart_step(
         }
         match plan_and_cache(&mut ctx, false)? {
             Some((plan, reference_height, handle)) => {
-                encode_schedule_from_plan(&plan, reference_height, handle)
+                encode_schedule_from_plan(&ctx.network, &plan, reference_height, handle)
             }
             None => Ok(encode_empty_schedule()),
         }
@@ -4077,7 +4083,7 @@ pub unsafe extern "C" fn zcashlc_migration_refresh_stale_transfers(
         let expired = state.expired_transactions(DuenessTargets::at(target));
         if expired.is_empty() {
             // Nothing to rebuild: the stored schedule IS current — serve it for re-display.
-            return encode_schedule_from_state(&state, tip);
+            return encode_schedule_from_state(&ctx.network, &state, tip);
         }
 
         let mut rng = UnwrapErr(SysRng);
@@ -4110,7 +4116,7 @@ pub unsafe extern "C" fn zcashlc_migration_refresh_stale_transfers(
         backend
             .replace_migration(&state)
             .map_err(|e| anyhow!("migration store write failed: {e}"))?;
-        encode_schedule_from_state(&state, tip)
+        encode_schedule_from_state(&ctx.network, &state, tip)
     });
     unwrap_exc_or_null(res)
 }
@@ -4580,6 +4586,8 @@ mod tests {
     fn h(v: u32) -> BlockHeight {
         BlockHeight::from_u32(v)
     }
+
+    const MAINNET: NetworkParams = NetworkParams::Standard(Network::MainNetwork);
 
     #[allow(clippy::too_many_arguments)]
     fn test_transaction_from_parts(
@@ -5107,7 +5115,7 @@ mod tests {
     #[test]
     fn immediate_run_unmined_within_expiry_is_pending() {
         let run = immediate_lookup(100, None, Some(500));
-        assert!(immediate_run_pending(&run, h(300)));
+        assert!(immediate_run_pending(&MAINNET, &run, h(300)));
     }
 
     #[test]
@@ -5115,22 +5123,33 @@ mod tests {
         // A mined immediate sweep is CONSUMED — the swept balance is zero and there is nothing
         // for the app to acknowledge, so it reports no progress at all.
         let run = immediate_lookup(100, Some(250), Some(500));
-        assert!(!immediate_run_pending(&run, h(300)));
+        assert!(!immediate_run_pending(&MAINNET, &run, h(300)));
     }
 
     #[test]
     fn immediate_run_expired_unmined_is_not_pending() {
         let run = immediate_lookup(100, None, Some(200));
-        assert!(!immediate_run_pending(&run, h(300)));
+        assert!(!immediate_run_pending(&MAINNET, &run, h(300)));
     }
 
     #[test]
     fn immediate_run_unknown_expiry_uses_fallback_bound() {
-        let run = immediate_lookup(100, None, None);
-        // Still within the fallback bound (100 + 40 = 140).
-        assert!(immediate_run_pending(&run, h(140)));
-        // Past the fallback bound: expired.
-        assert!(!immediate_run_pending(&run, h(141)));
+        // The default transaction-expiry delta: 40 blocks before NU7, 120 from it.
+        for (recorded_at, delta) in [(3_500_000, 40), (3_600_000, 120)] {
+            let run = immediate_lookup(recorded_at, None, None);
+            // Still within the fallback bound.
+            assert!(immediate_run_pending(
+                &MAINNET,
+                &run,
+                h(recorded_at + delta)
+            ));
+            // Past the fallback bound: expired.
+            assert!(!immediate_run_pending(
+                &MAINNET,
+                &run,
+                h(recorded_at + delta + 1)
+            ));
+        }
     }
 
     #[test]
@@ -5179,7 +5198,13 @@ mod tests {
     #[test]
     fn schedule_rows_sort_chronologically_with_prep_offset() {
         let mut rng = StdRng::seed_from_u64(7);
-        let schedule = scheduling::schedule(&SchedulingParams::ZIP_318, h(1_000), 5, &mut rng);
+        let schedule = scheduling::schedule(
+            &SchedulingParams::ZIP_318,
+            &BlockSpacing::UNIFORM,
+            h(1_000),
+            5,
+            &mut rng,
+        );
         // The engine hands the crossing values straight over; they are already net of the fee
         // buffer that pays each transfer's own fee.
         let crossing_values: Vec<Zatoshis> = (1..=5).map(|i| zat(i * 100_000_000)).collect();
@@ -5215,7 +5240,13 @@ mod tests {
         let expected_total: u64 = crossing_values.iter().map(|z| u64::from(*z)).sum();
 
         let mut rng_a = StdRng::seed_from_u64(1);
-        let schedule_a = scheduling::schedule(&SchedulingParams::ZIP_318, h(1_000), 5, &mut rng_a);
+        let schedule_a = scheduling::schedule(
+            &SchedulingParams::ZIP_318,
+            &BlockSpacing::UNIFORM,
+            h(1_000),
+            5,
+            &mut rng_a,
+        );
         let rows_a = schedule_rows(
             &planned_transfers(0, &schedule_a),
             &crossing_values,
@@ -5224,7 +5255,13 @@ mod tests {
         .unwrap();
 
         let mut rng_b = StdRng::seed_from_u64(99);
-        let schedule_b = scheduling::schedule(&SchedulingParams::ZIP_318, h(1_000), 5, &mut rng_b);
+        let schedule_b = scheduling::schedule(
+            &SchedulingParams::ZIP_318,
+            &BlockSpacing::UNIFORM,
+            h(1_000),
+            5,
+            &mut rng_b,
+        );
         let rows_b = schedule_rows(
             &planned_transfers(0, &schedule_b),
             &crossing_values,
@@ -5259,7 +5296,13 @@ mod tests {
     #[test]
     fn schedule_rows_reject_length_mismatch() {
         let mut rng = StdRng::seed_from_u64(7);
-        let schedule = scheduling::schedule(&SchedulingParams::ZIP_318, h(1_000), 3, &mut rng);
+        let schedule = scheduling::schedule(
+            &SchedulingParams::ZIP_318,
+            &BlockSpacing::UNIFORM,
+            h(1_000),
+            3,
+            &mut rng,
+        );
         let crossing_values = vec![zat(100)];
         assert!(
             schedule_rows(
@@ -5291,6 +5334,7 @@ mod tests {
         .unwrap();
         let schedule = scheduling::schedule(
             &SchedulingParams::ZIP_318,
+            &BlockSpacing::UNIFORM,
             h(1_000),
             crossing_values.len(),
             &mut rng,
@@ -5323,15 +5367,26 @@ mod tests {
     fn estimated_duration_hours_is_measured_from_now_to_the_last_broadcast() {
         let heights = [h(1_000_336), h(1_000_432)];
         assert_eq!(
-            estimated_duration_hours(heights.into_iter(), h(1_000_000)),
+            estimated_duration_hours(&MAINNET, heights.into_iter(), h(1_000_000)),
             9
         );
+    }
+
+    /// From NU7 an hour is 144 blocks, and a schedule that crosses activation is measured on both
+    /// sides of it.
+    #[test]
+    fn estimated_duration_hours_follows_the_nu7_block_spacing() {
+        let hours = |from, to| estimated_duration_hours(&MAINNET, std::iter::once(h(to)), h(from));
+        assert_eq!(hours(3_600_000, 3_600_000 + 10 * 144), 10);
+        // Ten hours of 75-second blocks up to the last block before NU7, then ten of 25-second ones.
+        let last_pre_nu7 = 3_543_404;
+        assert_eq!(hours(last_pre_nu7 - 10 * 48, last_pre_nu7 + 10 * 144), 20);
     }
 
     #[test]
     fn estimated_duration_hours_empty_schedule_is_zero() {
         assert_eq!(
-            estimated_duration_hours(std::iter::empty(), h(1_000_000)),
+            estimated_duration_hours(&MAINNET, std::iter::empty(), h(1_000_000)),
             0
         );
     }
@@ -5342,7 +5397,7 @@ mod tests {
         // `0` rather than underflowing.
         let heights = [h(900_000), h(950_000), h(1_000_000)];
         assert_eq!(
-            estimated_duration_hours(heights.into_iter(), h(1_000_000)),
+            estimated_duration_hours(&MAINNET, heights.into_iter(), h(1_000_000)),
             0
         );
     }
@@ -5368,19 +5423,19 @@ mod tests {
     fn stored_duration_hours_is_measured_from_now_to_the_last_scheduled_height() {
         let a = transfer_at(0, 1_000_336);
         let b = transfer_at(1, 1_000_432);
-        assert_eq!(stored_duration_hours(&[&a, &b], h(1_000_000)), 9);
+        assert_eq!(stored_duration_hours(&MAINNET, &[&a, &b], h(1_000_000)), 9);
     }
 
     #[test]
     fn stored_duration_hours_empty_is_zero() {
-        assert_eq!(stored_duration_hours(&[], h(1_000_000)), 0);
+        assert_eq!(stored_duration_hours(&MAINNET, &[], h(1_000_000)), 0);
     }
 
     #[test]
     fn stored_duration_hours_all_overdue_is_zero() {
         let a = transfer_at(0, 900_000);
         let b = transfer_at(1, 950_000);
-        assert_eq!(stored_duration_hours(&[&a, &b], h(1_000_000)), 0);
+        assert_eq!(stored_duration_hours(&MAINNET, &[&a, &b], h(1_000_000)), 0);
     }
 
     /// The DTO-constructing encode path end to end: `encode_schedule_from_state` must thread its
@@ -5428,8 +5483,8 @@ mod tests {
             AnchorBucketInterval::ZIP_318,
         );
 
-        let schedule_ptr =
-            encode_schedule_from_state(&state, h(1_000_000)).expect("encoding must succeed");
+        let schedule_ptr = encode_schedule_from_state(&MAINNET, &state, h(1_000_000))
+            .expect("encoding must succeed");
         let schedule = unsafe { &*schedule_ptr };
         assert_eq!(schedule.estimated_duration_hours, 9);
         assert_eq!(
@@ -7820,12 +7875,17 @@ mod tests {
         }
     }
 
-    /// Minimal valid PCZT bytes (an empty NU6.3 v6 PCZT). The engine's prove path parses the
+    /// Minimal valid PCZT bytes (an empty NU7 v6 PCZT). The engine's prove path parses the
     /// stored PCZT before consulting the prover, so prove fixtures need bytes that parse — unlike
     /// the state-derivation fixtures' `vec![0u8]` placeholder.
     fn minimal_pczt_bytes() -> Vec<u8> {
-        pczt::roles::creator::Creator::new(u32::from(BranchId::Nu6_3), 10_000, 133, None, None)
-            .expect("an NU6.3 PCZT creator")
+        minimal_pczt_bytes_for(BranchId::Nu7)
+    }
+
+    /// [`minimal_pczt_bytes`], built for `branch`.
+    fn minimal_pczt_bytes_for(branch: BranchId) -> Vec<u8> {
+        pczt::roles::creator::Creator::new(u32::from(branch), 10_000, 133, None, None)
+            .expect("a v6 PCZT creator")
             .build()
             .expect("an empty v6 PCZT builds")
             .serialize()
@@ -11117,9 +11177,9 @@ mod tests {
         let state = custom_state(
             MigrationStatus::InProgress,
             vec![
-                transfer(0, 3_500_000),
-                transfer(1, 3_500_100),
-                transfer(2, 3_500_300),
+                transfer(0, 3_550_000),
+                transfer(1, 3_550_100),
+                transfer(2, 3_550_300),
             ],
         );
         // The counterfactual the drive fixes: every row of the backlog starts due at the scanned
@@ -11165,7 +11225,7 @@ mod tests {
             3_600_001,
             "the release lands at the scanned target, where the wallet can execute it"
         );
-        // The lag is 3,600,001 - 3,500,000 = 100,001 blocks; every deferred row moves by it.
+        // The lag is 3,600,001 - 3,550,000 = 50,001 blocks; every deferred row moves by it.
         assert_eq!(
             stored_scheduled_height(&stored, 1),
             3_600_101,

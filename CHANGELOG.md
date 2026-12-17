@@ -82,6 +82,8 @@ Changes are relative to `2.8.0-rc.3`.
   indices to resubmit.
 
 ## Changed
+- The Rust backend builds on librustzcash's own NU8 backport to the 0.25 line (`bfb6f9e`, zcash/librustzcash#3676), patched over the whole crate family, so wallets keep syncing and signing past NU8 (mainnet 3,685,000, testnet 4,726,000); a build without it stops syncing at activation. Arti moves to 0.44 with it. `zcash_primitives` and `zcash_transparent` are locked to the backport's 0.31.0 and 0.11.0 rather than crates.io's 0.31.1 and 0.11.1, which know no NU8.
+
 
 - The Rust core builds against the librustzcash NU7 releases (`zcash_protocol` 0.11.0,
   `zcash_client_backend` 0.25.0, `zcash_client_sqlite` 0.23.0, `pczt` 0.10.0), which know NU7's

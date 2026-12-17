@@ -97,8 +97,8 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 
 # Tor
-fs-mistrust = "0.14"
-tor-rtcompat = "0.43"
+fs-mistrust = "0.15"
+tor-rtcompat = "0.44"
 rust_decimal = { version = "1", default-features = false, features = ["c-repr"] }
 # - The "static" feature is required for the "compression" default feature of arti-client.
 xz2 = { version = "0.1", features = ["static"] }
@@ -156,6 +156,24 @@ crate-type = ["staticlib"]
 lto = true
 
 [patch.crates-io]
+# NU8 (mainnet 3,685,000, testnet 4,726,000) has no crates.io release of the wallet crates, so
+# these take librustzcash's own backport of it to the 0.25 line (zcash/librustzcash#3676), which
+# keeps every version above and moves arti to 0.44. Patching the whole family keeps one copy of
+# each crate. Drop this once crates.io has wallet releases with NU8.
+f4jumble = { git = "https://github.com/zcash/librustzcash", rev = "bfb6f9e67ac37aa1b0d5241eca0fcf155548b92f" }
+pczt = { git = "https://github.com/zcash/librustzcash", rev = "bfb6f9e67ac37aa1b0d5241eca0fcf155548b92f" }
+zcash_address = { git = "https://github.com/zcash/librustzcash", rev = "bfb6f9e67ac37aa1b0d5241eca0fcf155548b92f" }
+zcash_client_backend = { git = "https://github.com/zcash/librustzcash", rev = "bfb6f9e67ac37aa1b0d5241eca0fcf155548b92f" }
+zcash_client_sqlite = { git = "https://github.com/zcash/librustzcash", rev = "bfb6f9e67ac37aa1b0d5241eca0fcf155548b92f" }
+zcash_encoding = { git = "https://github.com/zcash/librustzcash", rev = "bfb6f9e67ac37aa1b0d5241eca0fcf155548b92f" }
+zcash_keys = { git = "https://github.com/zcash/librustzcash", rev = "bfb6f9e67ac37aa1b0d5241eca0fcf155548b92f" }
+zcash_pool_migration = { git = "https://github.com/zcash/librustzcash", rev = "bfb6f9e67ac37aa1b0d5241eca0fcf155548b92f" }
+zcash_primitives = { git = "https://github.com/zcash/librustzcash", rev = "bfb6f9e67ac37aa1b0d5241eca0fcf155548b92f" }
+zcash_proofs = { git = "https://github.com/zcash/librustzcash", rev = "bfb6f9e67ac37aa1b0d5241eca0fcf155548b92f" }
+zcash_protocol = { git = "https://github.com/zcash/librustzcash", rev = "bfb6f9e67ac37aa1b0d5241eca0fcf155548b92f" }
+zcash_transparent = { git = "https://github.com/zcash/librustzcash", rev = "bfb6f9e67ac37aa1b0d5241eca0fcf155548b92f" }
+zip321 = { git = "https://github.com/zcash/librustzcash", rev = "bfb6f9e67ac37aa1b0d5241eca0fcf155548b92f" }
+
 # DO NOT ALTER THIS COMMENT
 #
 # This section is left in place to ensure that development against in-progress

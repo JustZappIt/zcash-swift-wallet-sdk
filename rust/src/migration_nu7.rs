@@ -309,6 +309,7 @@ mod tests {
             nu6_2: Some(BlockHeight::from_u32(1)),
             nu6_3: Some(BlockHeight::from_u32(2)),
             nu7,
+            nu8: None,
         };
         let custom = |nu7, tip| Nu7Guard {
             network: NetworkParams::Custom {

@@ -4637,8 +4637,9 @@ pub extern "C" fn zcashlc_set_custom_network(
         nu6_1: height(nu6_1),
         nu6_2: height(nu6_2),
         nu6_3: height(nu6_3),
-        // The FFI takes no NU7 height, so a custom network never activates NU7.
+        // The FFI takes no NU7 or NU8 height, so a custom network never activates either.
         nu7: None,
+        nu8: None,
     };
 
     match CUSTOM_PARAMS.write() {
@@ -4772,6 +4773,7 @@ mod tests {
                 nu6_2: height,
                 nu6_3: height,
                 nu7: height,
+                nu8: height,
             },
         };
         assert_eq!(
